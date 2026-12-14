@@ -5,6 +5,8 @@
 ## 日常使用
 
 - 双击 `OneDriveGuard.exe` 打开状态窗口。已有实例时会显示现有窗口，最多需要等 2 秒。也可以双击任务栏通知区域中的守护图标。
+- 在「登录时启动」右侧点「启动设置」，即可打开 Windows 的「设置 → 应用 → 启动」。在这里找 **OneDrive 代理守护**。在「任务管理器 → 启动应用」中找 **OneDriveGuard.exe**。两处指向同一个程序，另一个 Microsoft OneDrive 是同步客户端本身。
+- 若程序中已勾选登录自启，但 Windows 把它禁用了，请在上述任一系统入口重新启用。程序不会自行覆盖 Windows 的禁用选择。
 - 想先看检测结果，可以双击「仅检查状态.cmd」。它只显示这次检查的结果，不会启动守护或改变现有守护的行为。
 - 关闭窗口会隐藏到托盘。点「退出守护」会停止监测，保留登录自启设置和 OneDrive 当时的开关状态。
 - 需要临时同步时，先关闭系统代理、PAC 和 TUN。若代理仍开启，可先退出守护再手动打开 OneDrive，此时同步可能消耗代理流量。
@@ -30,7 +32,7 @@ OneDrive 退出期间，本地文件的修改要等同步恢复后才能上传�
 
 ## 安装位置与停用
 
-启用「登录 Windows 时自动在后台运行」后，程序将可执行文件复制到当前用户的本地目录。这样即使 OneDrive 没有运行，也能在下次登录时启动守护。
+勾选「登录时启动」后，程序将可执行文件复制到当前用户的本地目录。这样即使 OneDrive 没有运行，也能在下次登录时启动守护。
 
 - 本机程序和日志位于 `%LOCALAPPDATA%\OneDriveProxyGuard\`。日志文件为 `guard.log`，约 256 KiB 后轮换，保留一份旧日志。
 - 当前用户的登录项为 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `OneDriveProxyGuard`，启动参数为 `--hidden`。
@@ -46,5 +48,13 @@ OneDrive 退出期间，本地文件的修改要等同步恢复后才能上传�
 ```
 
 构建只会更新项目目录里的 EXE。要替换已安装版本，先取消自启并退出旧版，再运行新版本并重新勾选自启。
+
+构建时会执行逻辑测试，并在 100%、125%、150%、175%、200%、250% 六种比例下检查按钮宽度、控件重叠和长消息换行。测试使用模拟的同步客户端，不触发实际同步。Git 保存源码和测试，忽略生成的 EXE 和临时文件。
+
+## 后台开销
+
+后台仍每 2 秒检查一次。托盘模式下，若系统代理或 PAC 已足以触发保护，程序会跳过网卡枚举。若没有代理且没有待确认的退出或恢复操作，则跳过进程检查。打开窗口时会刷新完整状态。
+
+需要查找 OneDrive 时，优先使用 Windows 11 的 [SystemBasicProcessInformation](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation) 按文件名筛选进程，再核对当前会话和安装路径。接口不可用或返回的数据未通过检查时回退到 .NET 查询。登录自启时只加载托盘，打开窗口时再创建界面，隐藏到托盘时释放窗口资源。监测状态无变化时不重复刷新托盘。
 
 检测实现使用微软文档描述的 [WinINet 连接标志](https://learn.microsoft.com/en-us/windows/win32/api/wininet/ns-wininet-internet_per_conn_optiona)。退出和恢复使用 [Microsoft Q&A 中列出的 OneDrive 命令行参数](https://learn.microsoft.com/en-us/answers/questions/4146363/how-to-close-batch-file-cmd-command-automatically) `/shutdown` 和 `/background`。若客户端版本或安装位置发生变化，可用只读检查和日志核对效果。

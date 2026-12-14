@@ -42,11 +42,13 @@ namespace OneDriveProxyGuard
                 (status == OperationalStatus.Unknown && hasAddress));
         }
 
-        public static NetworkState Read()
+        public static NetworkState Read(bool includeAll = true)
         {
             var state = new NetworkState();
             try { state.AddFlags(ProxyFlags.Read()); }
             catch (Exception e) { state.Errors.Add("系统代理读取失败 (" + e.Message + ")"); }
+            // 系统代理已足以决定退出。仅在窗口可见或需要判断直连时枚举网卡。
+            if (state.Active && !includeAll) return state;
             try
             {
                 foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -108,18 +110,91 @@ namespace OneDriveProxyGuard
 
     internal sealed class OneDrive : ISyncClient
     {
-        private readonly int session = Process.GetCurrentProcess().SessionId;
+        private readonly int session, ownId;
+        public OneDrive()
+        {
+            using (var current = Process.GetCurrentProcess()) { session = current.SessionId; ownId = current.Id; }
+        }
         private static readonly string[] Locations = {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft OneDrive\OneDrive.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft OneDrive\OneDrive.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\OneDrive\OneDrive.exe")
         };
 
+        // SYSTEM_BASICPROCESS_INFORMATION (x64)。不读取线程、计时或内存统计。
+        private const int SystemBasicProcessInformation = 252;
+        private byte[] buffer = new byte[65536];
+        private bool useBasic = IntPtr.Size == 8;
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(int kind, IntPtr data, int size, out int written);
+
+        private bool FindIds(string fileName, List<int> matches)
+        {
+            int written;
+            var pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+            try
+            {
+                IntPtr data = pin.AddrOfPinnedObject();
+                int code = NtQuerySystemInformation(SystemBasicProcessInformation, data, buffer.Length, out written);
+                if (code != 0)
+                {
+                    if (written > buffer.Length && written < 4194304) buffer = new byte[written + 8192];
+                    if (code == unchecked((int)0xC0000003)) useBasic = false;
+                    return false;
+                }
+                if (written > buffer.Length) return false;
+                bool sawSelf = false;
+                for (int offset = 0; offset <= written - 48; )
+                {
+                    int skip = BitConverter.ToInt32(buffer, offset);
+                    int id = BitConverter.ToInt32(buffer, offset + 8);
+                    if (id == ownId) sawSelf = true;
+                    int bytes = BitConverter.ToUInt16(buffer, offset + 32);
+                    if (bytes == fileName.Length * 2)
+                    {
+                        long pos = BitConverter.ToInt64(buffer, offset + 40) - data.ToInt64();
+                        if (pos < 0 || pos > written - bytes) return false;
+                        string name = System.Text.Encoding.Unicode.GetString(buffer, (int)pos, bytes);
+                        if (string.Equals(name, fileName, StringComparison.OrdinalIgnoreCase)) matches.Add(id);
+                    }
+                    if (skip == 0) return sawSelf;
+                    if (skip < 48 || skip > written - offset) return false;
+                    offset += skip;
+                }
+                return false;
+            }
+            catch (EntryPointNotFoundException) { useBasic = false; return false; }
+            finally { pin.Free(); }
+        }
+
+        internal IEnumerable<Process> Candidates(string fileName)
+        {
+            var matches = new List<int>();
+            if (!useBasic || !FindIds(fileName, matches))
+            {
+                foreach (var item in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(fileName))) yield return item;
+                yield break;
+            }
+            foreach (int id in matches)
+            {
+                Process candidate;
+                try { candidate = Process.GetProcessById(id); }
+                catch (ArgumentException) { continue; }
+                yield return candidate;
+            }
+        }
+
+        internal static string ValidateHandoff(string path)
+        {
+            return Array.Exists(Locations, item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase))
+                && File.Exists(path) ? path : null;
+        }
+
         public string RunningPath()
         {
             string match = null;
             bool unknown = false;
-            foreach (Process p in Process.GetProcessesByName("OneDrive"))
+            foreach (Process p in Candidates("OneDrive.exe"))
             using (p)
             {
                 try
@@ -170,19 +245,25 @@ namespace OneDriveProxyGuard
             }
         }
 
-        public Guard(ISyncClient client, Action<string> log, bool resume)
+        public Guard(ISyncClient client, Action<string> log, bool resume, string pending = null)
         {
             this.client = client;
             this.log = log;
             AutoResume = resume;
+            if (resume) stoppedPath = pending;
         }
 
         // now 来自单调时钟，测试可以在不操作真实客户端的情况下推进时间。
-        public void Tick(NetworkState network, long now)
+        public void Tick(NetworkState network, long now, bool visible = true)
         {
             Warning = network.Errors.Count > 0;
             if (!network.Clear || now - lastSample > 5) clearSince = -1;
             lastSample = now;
+            if (!visible && network.Clear && requestedPath == null && stoppedPath == null)
+            {
+                Status = "正在监测代理";
+                return;
+            }
             try
             {
                 string running = client.RunningPath();
@@ -225,7 +306,7 @@ namespace OneDriveProxyGuard
                 if (!AutoResume || stoppedPath == null) return;
                 if (!network.Clear)
                 {
-                    Status = "已关闭，等待代理解除";
+                    Status = "OneDrive 已关闭，等待代理解除";
                     return;
                 }
                 if (clearSince < 0) clearSince = now;

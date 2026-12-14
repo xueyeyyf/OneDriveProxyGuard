@@ -6,8 +6,8 @@ namespace OneDriveProxyGuard
     internal sealed class FakeClient : ISyncClient
     {
         internal bool Running, Fail, Ignore;
-        internal int Stops, Resumes;
-        public string RunningPath() { return Running ? "fake" : null; }
+        internal int Stops, Resumes, Reads;
+        public string RunningPath() { Reads++; return Running ? "fake" : null; }
         public void Shutdown(string path)
         {
             Stops++;
@@ -93,6 +93,30 @@ namespace OneDriveProxyGuard
             Check(guard.Warning, "unconfirmed shutdown warning");
             guard.Tick(proxy, 402);
             Check(!guard.Warning, "clear warning after confirmation");
+            var background = new FakeClient { Running = true };
+            var monitor = new Guard(background, delegate {}, true);
+            monitor.Tick(direct, 0, false);
+            Check(background.Reads == 0, "no idle process scan");
+            monitor.Tick(direct, 2, true);
+            Check(background.Reads == 1, "refresh when visible");
+            monitor.Tick(proxy, 4, false);
+            monitor.Tick(direct, 6, false);
+            Check(background.Reads == 3 && background.Stops == 1, "background shutdown confirmation");
+            for (int i = 8; i <= 36; i += 2) monitor.Tick(direct, i, false);
+            Check(background.Resumes == 1, "background resume");
+            background.Running = false;
+            monitor = new Guard(background, delegate {}, true, "fake");
+            monitor.Tick(proxy, 40, false);
+            for (int i = 42; i <= 72; i += 2) monitor.Tick(direct, i, false);
+            Check(background.Resumes == 2, "upgrade handoff");
+            Check(OneDrive.ValidateHandoff("unknown.exe") == null, "reject unrecognized handoff");
+            bool found = false;
+            using (var me = System.Diagnostics.Process.GetCurrentProcess())
+            {
+                foreach (var p in new OneDrive().Candidates(me.ProcessName + ".exe"))
+                    using (p) if (p.Id == me.Id) found = true;
+            }
+            Check(found, "detect current process by exact name and session");
             Console.WriteLine("{0} tests passed.", passed);
         }
     }
